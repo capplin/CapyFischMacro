@@ -1,0 +1,6 @@
+# your own settings and logs: they can hold your private Discord webhook link
+FischMacro.ini
+problems/
+
+# built programs go on the Releases page
+*.exe
