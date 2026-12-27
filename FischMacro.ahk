@@ -289,7 +289,7 @@ MainLoop() {
                     StopMacro(fails " casts in a row got no bite")
                     break
                 }
-                AddLog("No bite after " waited " s. Taking the rod out again and casting")
+                AddLog("No bite after " waited " s. Taking the rod out again and casting"), Daily.Close()
                 if (!Lost && Cfg["CastMode"] != "Timed")
                     FreshRod()
             }
@@ -429,6 +429,7 @@ TakeTrip() {
     Trip.due := false, Trip.tries := Trip.rests := 0
     BackToRod()
     AddLog("Fishing right here instead")
+    Daily.Close(true)
 }
 
 ; ================================================================ actions ====
@@ -489,7 +490,7 @@ Cast() {
         if (ok = "idle" && (idle < 3 || A_TickCount - idleAt < 1000))
             continue
         AddLog(ok = "idle" ? "The rod takes no clicks. Taking it out again" : ok = "away" ? "The game put your rod away. Taking it out again" : "No power bar. Taking the rod out again")
-        idle := 0
+        idle := 0, Daily.Close()
         if !FreshRod()
             return false
     }
@@ -852,7 +853,7 @@ HotbarState() {
     if Reeling
         return "hidden"
     at := GrabReel(OwnRow())
-    return LineRow(Cap, at.row, at.left + at.track * 0.2302, at.left + at.track * 0.7688) = "" && !(OwnBar && OwnBar.HasProp("neck") && Neck.Meet(at, OwnRow())) ? "unsure" : "hidden"
+    return LineRow(Cap, at.row, at.left + at.track * 0.2302, at.left + at.track * 0.7688) = "" && !(OwnBar && OwnBar.HasProp("neck") && MeetSpecial(at, OwnRow())) ? "unsure" : "hidden"
 }
 
 ; ------------------------------------------------------- when the colors are a bit off ---
@@ -965,7 +966,7 @@ class Catchup {
         if (A_TickCount - FightEnd < 400 || HotbarState() != "hidden")
             return false
         at := GrabReel(OwnRow())
-        return LineRow(Cap, at.row, at.left + at.track * 0.2302, at.left + at.track * 0.7688) != "" || Neck.Meet(at, OwnRow())
+        return LineRow(Cap, at.row, at.left + at.track * 0.2302, at.left + at.track * 0.7688) != "" || MeetSpecial(at, OwnRow())
     }
     ; Stays with a fight that's already going on. Returns the reel once its bar is found, or 0
     ; when there's no fight (any more)
@@ -1354,11 +1355,221 @@ class Parry {
         return Max(half, Min(1 - half, Max(x - room, Min(x + room, fish))))
     }
 }
+
+; ------------------------------------------------------------------ the Maelstrom
+; Its bar goes from purple on the left to pale blue on the right. It opens at half its width and
+; then grows, so it can't be learned like other bars. On top of it sits a dark panel with a charge
+; meter that goes along with it. Holding fills the meter, and letting go while it's over 80% and
+; the fish is inside gives 15% progress. It answers the same questions as Neck and Skin.
+; All sizes are measured in a game that's 2560 wide
+class Glacier {
+    ready := true, good := true, live := true, wrong := 0, usual := 1, dx := 0, dc := 0, neck := true, ring := 0, hitAt := -9999
+    __New(vw, vh) {
+        this.vw := vw, this.vh := vh, this.k := vw / 2560, this.track := vw * 0.404, this.lineAt := 0, this.width := 0.447 * this.track
+        this.lastGood := 0, this.off := 0, this.charge := 0, this.falling := false, this.letGo := 0, this.boosts := 0, this.wide := 0
+    }
+    Left(c) => (c.w - this.track) / 2
+    ; purple to pale blue: blue is always full, and the more red the more to the right
+    static Ice(v) {
+        if (v < 0)
+            return 0
+        r := v >> 16 & 255, g := v >> 8 & 255, b := v & 255
+        return b >= 232 && r >= 126 && r <= 226 && g - r >= 2 && g - r <= 27 && b - r >= 26
+    }
+    static Dark(v) => v >= 0 && (v >> 16 & 255) < 92 && (v >> 8 & 255) < 92 && (v & 255) < 100
+    ; the height of the bar: {dy, n: at how many places}, 0 if it can't be seen
+    Find(c, row, reach) {
+        k := this.k, left := this.Left(c), box := Map(), n := 0, r0 := r1 := -1, x := left + 6 * k, hop := Max(1, Round(2 * k))
+        while (x < left + this.track) {
+            y := row
+            if (Glacier.Ice(Neck.Px(c, x, y)) || Glacier.Ice(Neck.Px(c, x, y := row - reach * 0.6)) || Glacier.Ice(Neck.Px(c, x, y := row + reach * 0.6))) {
+                top := low := Round(y)
+                while (top > row - 80 * k && Glacier.Ice(Neck.Px(c, x, top - 1)))
+                    top--
+                while (low < row + 80 * k && Glacier.Ice(Neck.Px(c, x, low + 1)))
+                    low++
+                if (Abs(low - top + 1 - 52 * k) < Max(3, 7 * k)) {
+                    dy := Round((top + low) / 2 - row), box[dy] := (box.Has(dy) ? box[dy] : 0) + 1, n++
+                    red := Neck.Px(c, x, y) >> 16 & 255, r0 := r0 < 0 ? red : r0, r1 := red
+                }
+            }
+            x += 24 * k
+        }
+        best := 0, at := 0
+        for dy, m in box
+            if ((s := m + (box.Has(dy - 1) ? box[dy - 1] : 0) + (box.Has(dy + 1) ? box[dy + 1] : 0)) > best)
+                best := s, at := dy
+        return best >= 4 ? {dy: at, n: best, rise: r1 - r0} : 0
+    }
+    ; {x, c, w, dy, ms, bs}, all in pixels of c
+    Look(c, row, mx, guess) {
+        now := A_TickCount, k := this.k, left := this.Left(c), end := left + this.track
+        if !(lvl := this.Find(c, row + this.off, 8 * k)) && (lvl := this.Find(c, row, 40 * k))
+            this.off := 0
+        else if lvl
+            lvl.dy += this.off
+        dy := lvl ? lvl.dy : this.off, y := row + dy, found := false
+        if lvl {
+            this.lastGood := now, this.off := dy
+            ; both ends, a bit above and below the arrow
+            a := b := -1, x := Round(left - 3 * k), y1 := Round(y - 20 * k), y2 := Round(y + 20 * k)
+            while (x <= end + 3 * k) {
+                if (Glacier.Ice(Neck.Px(c, x, y1)) || Glacier.Ice(Neck.Px(c, x, y2)))
+                    a := a < 0 ? x : a, b := x
+                x++
+            }
+            w := b - a + 1
+            if (w > 0.12 * this.track) {
+                ; it only grows at the start. Later something can cover one end
+                if (!this.wide || Abs(w - this.width) < 0.02 * this.track || w > this.width || ++this.less > 25)
+                    this.width := w, this.wide := Max(this.wide, w), this.less := 0
+                else if (Abs(b - this.width / 2 - guess) < Abs(a + this.width / 2 - guess))
+                    a := b - this.width
+                else
+                    b := a + this.width
+                bar := (a + b) / 2, found := true
+            }
+        }
+        ; The fish is outside, and the bar is see-through? The panel on top of it is still there
+        if (!found && (p := this.Panel(c, y, guess)) != "")
+            bar := p, found := true, this.lastGood := now
+        if (!found && now - this.lastGood > 420)
+            return 0
+        this.Meter(c, y, found ? bar : guess)
+        m := this.Fish(c, y, Max(left, mx - 0.2 * this.track), Min(end, mx + 0.2 * this.track), mx), m := m || now - this.fishAt < 160 ? m : this.Fish(c, y, left, end, mx)
+        if m
+            this.fishAt := now
+        return {x: m ? m.x : mx, c: found ? bar : guess, w: this.width, dy: Abs(dy) < 2 ? 0 : dy, ms: m ? 1 : 0.8, bs: found ? 1 : 0.3, unseen: !m}
+    }
+    less := 0, fishAt := 0
+    ; the middle of the dark panel, 368 wide, with its pale edge on top. "" if it isn't there
+    Panel(c, y, guess) {
+        k := this.k, left := this.Left(c), from := -1, last := -1, x := Round(left + 20 * k), best := "", y1 := Round(y - 35 * k), y2 := Round(y - 55 * k)
+        while (x <= left + this.track) {
+            on := x < left + this.track - 1 && Glacier.Dark(v := Neck.Px(c, x, y1)) && Glacier.Dark(Neck.Px(c, x, y2)) && Lum(Neck.Px(c, x, y - 63 * k)) > Lum(v) + 40
+            if on
+                from := from < 0 ? x : from, last := x
+            else if (from >= 0 && x - last > 22 * k) {
+                if (Abs(last - from - 366 * k) < 30 * k && (best = "" || Abs((from + last) / 2 - guess) < Abs(best - guess)))
+                    best := (from + last) / 2
+                from := -1
+            }
+            x++
+        }
+        return best
+    }
+    ; how full the charge meter is
+    Meter(c, y, mid) {
+        k := this.k, a := mid - 167 * k, n := full := red := miss := 0
+        loop 40 {
+            x := a + 334 * k * (A_Index - 0.5) / 40, hit := false
+            for d in [-44, -42, -46, -40, -48]
+                if ((v := Neck.Px(c, x, y + d * k)) >= 0 && (r := v >> 16 & 255) > 126) {
+                    hit := true, red += r > (v & 255)
+                    break
+                }
+            if hit
+                full := A_Index, n++, miss := 0
+            else if (++miss > 3)       ; (the fish covers a bit of it)
+                break
+        }
+        this.charge := n > 1 ? full / 40 : 0, this.falling := red > n / 2
+    }
+    ; the fish: a dark thin line that goes further up and down than the bar
+    Fish(c, y, from, to, near) {
+        k := this.k, gap := Max(3, Round(15 * k)), best := 0, start := -1, x := Round(from), top := 0
+        while (x <= to + 1) {
+            s := 0
+            if (x <= to)
+                for d in [-18, 18, 32, 36] {
+                    v := Lum(Neck.Px(c, x, y + d * k)), l := Lum(Neck.Px(c, x - gap, y + d * k)) - v, r := Lum(Neck.Px(c, x + gap, y + d * k)) - v
+                    ; darker than the bar, lighter than the track, or between them where the bar ends
+                    if (l > 14 && r > 14 || l < -12 && r < -12 || A_Index < 3 && Max(l, r) > 60 && Min(l, r) < -12)
+                        s++
+                    else if (A_Index < 3)
+                        break
+                }
+            if (s >= 2 && start < 0)
+                start := x, top := s
+            else if (s >= 2)
+                top := Max(top, s)
+            else if (start >= 0) {
+                w := x - start, mid := (start + x - 1) / 2
+                if (w >= 4 * k && w <= 24 * k && (!best || top - Abs(mid - near) / this.track * 9 > best.s))
+                    best := {x: mid, n: top, s: top - Abs(mid - near) / this.track * 9}
+                start := -1
+            }
+            x++
+        }
+        return best
+    }
+    Progress(c, row, a, b) {
+        k := this.k, a := this.Left(c) + this.track * 0.2234, b := this.Left(c) + this.track * 0.7747, y := row + 67 * k, last := miss := 0
+        loop 100 {
+            x := a + (b - a) * (A_Index - 0.5) / 100, hit := false
+            for d in [0, -3, 3]
+                if Glacier.Ice(Neck.Px(c, x, y + d * k)) {
+                    hit := true
+                    break
+                }
+            if hit
+                last := A_Index, miss := 0
+            else if (++miss > 4)
+                break
+        }
+        return last ? last / 100 : 0.01
+    }
+    ; Holding pushes the bar against the right end, and there the meter can fill up without the bar
+    ; going anywhere. So when the fish is well inside there, hold until it's over 80%, and let go
+    ; for a moment. Everywhere else following the fish comes first
+    Steer(want, fish, center, w, soon) {
+        now := A_TickCount
+        if (now - this.letGo < 50)
+            return false
+        low := 1 - w + Min(0.1, w * 0.24)
+        if (center + w / 2 < 0.975 || Min(fish, soon) < low)
+            return want
+        if (Holding && this.charge >= 0.85) {
+            this.letGo := now, this.boosts++, this.charge := 0
+            return false
+        }
+        return true
+    }
+    Real(w) => this.width / this.track
+    RealFull(w) => Max(this.wide, this.width) / this.track
+    Body(p*) => 1
+    StartLine(p*) => true
+    LearnLine(p*) => 0
+    Any(p*) => 0
+    About() => "Maelstrom, " Round(this.width / this.track, 3) " wide, " this.boosts " boosts"
+    static one := 0
+    static Meet(at, row) {
+        global OwnBar
+        if (!this.one || this.one.vw != View.w || this.one.vh != View.h)
+            this.one := Glacier(View.w, View.h)
+        it := this.one, k := it.k
+        if !(lvl := it.Find(Cap, at.row, 14 * k)) || lvl.rise < 18
+            return 0
+        ; the dark track next to it, and the line of the progress below
+        y := at.row + lvl.dy, dark := 0
+        for p in [0.02, 0.05, 0.1, 0.15, 0.85, 0.9, 0.95, 0.98]
+            dark += Glacier.Dark(Neck.Px(Cap, at.left + it.track * p, y + 8 * k))
+        if (dark < 3)
+            return 0
+        it.off := 0, it.wide := 0, it.less := 0, it.boosts := 0, it.letGo := 0, mid := Cap.w / 2
+        if (!(r := it.Look(Cap, at.row, mid, mid)) || r.bs < 0.5 || r.unseen)
+            return 0
+        OwnBar := it
+        return {cy: row + lvl.dy, skin: it, fish: (r.x - at.left) / it.track, center: (r.c - at.left) / it.track, place: y, ms: 1, bs: 1, a: at.left + it.track * 0.2302, b: at.left + it.track * 0.7688, neck: true}
+    }
+}
+; bars that need a reader of their own
+MeetSpecial(at, row) => (n := Neck.Meet(at, row)) ? n : Glacier.Meet(at, row)
 FindOwn(least := 0.8) {
     if (!OwnBar || !OwnBar.ready || OwnBar.vw != View.w || A_TickCount - FalseOwn < 1500)
         return 0
     row := OwnRow(), at := GrabReel(row)
-    if (n := Neck.Meet(at, row))
+    if (n := MeetSpecial(at, row))
         return n
     if OwnBar.HasProp("neck")
         return 0
@@ -1398,7 +1609,7 @@ MeetOwn() {
     if (A_TickCount - FalseOwn < 1500)
         return new := 0
     row := OwnRow(), at := GrabReel(row), mid := Round(at.left + at.track / 2), a := at.left + at.track * 0.2302, b := at.left + at.track * 0.7688
-    if (n := Neck.Meet(at, row)) {
+    if (n := MeetSpecial(at, row)) {
         new := 0
         ; while it's still sliding into place it isn't where it's going to rest
         if (A_TickCount - seenAt > 700)
@@ -1413,10 +1624,10 @@ MeetOwn() {
     if (new && A_TickCount - seenAt < 500 && (Abs(d - d0) <= 1 || Max(Abs(d), Abs(d0)) <= 4.5)) {
         if (A_TickCount - seenAt < 90)
             return 0
-        r := new.Look(Cap, new.row, mid, mid)
+        r := new.Look(Cap, new.row, mid, mid), expect0 := OwnWidth()
         if (r && r.ms > 0.85 && r.bs > 0.6 && !r.dy && Abs(r.x - mid) < 5 && Abs(r.c - mid) < 5) {
             looks++, seenAt := A_TickCount
-            if (looks < 2 || seenAt - since < (d > 6 ? 600 : 250))
+            if (looks < 2 || seenAt - since < (expect0 && new.RealFull(0) < expect0 * 0.75 ? 1000 : d > 6 ? 600 : 250))
                 return 0
             own := new, new := 0, own.dx := r.x - mid, own.dc := r.c - mid
             if !own.StartLine(Cap, own.row, a, b)
@@ -3206,6 +3417,8 @@ ReelIn(first) {
                 }
             }
             want := duel.Look(sec, fish, center, !ending, progress > 0.19)
+            if (skin && skin.HasProp("charge") && !ending)
+                want := skin.Steer(want, fish, center, size.w, duel.fish.At(sec + 0.3))
             if (!want || Holding || !ending)
                 Mouse(want)
         }
@@ -4876,6 +5089,40 @@ AllText(lines) {
         s .= l.text "`n"
     return s
 }
+; After joining, the Daily Reward window can stand in the middle of the game, and then no click
+; gets through to the rod. Takes the reward and closes it with the arrow at its left side
+class Daily {
+    static at := -99999
+    static Close(force := false) {
+        if (!force && A_TickCount - this.at < 15000)
+            return false
+        this.at := A_TickCount, done := false
+        loop 3 {
+            if !this.Open()
+                break
+            if (A_Index = 1) {
+                for f in FindWords(ReadWords(0.285, 0.29, 0.29, 0.46), "Claim", true, 0)
+                    if (f.w < View.w * 0.05) {
+                        ClickAt(f.mx, f.my), AddLog("Took the daily reward")
+                        if !Nap(1500)
+                            return done
+                        break
+                    }
+                if !this.Open()
+                    return true
+            }
+            ClickAt(View.w * 0.3025, View.h * 0.434), done := true
+            if !Nap(1100)
+                return done
+        }
+        if done
+            AddLog("Closed the Daily Reward window"), KeepOff()
+        return done
+    }
+    static Open() => FindWords(ReadWords(0.28, 0.2, 0.24, 0.1), "Daily Reward").Length > 0
+}
+; the mouse away from anything it could press
+KeepOff() => MoveMouse(View.w * 0.5, View.h * 0.62)
 ; one normal click somewhere in the game
 ClickAt(x, y) {
     if !Alive()
@@ -11943,7 +12190,7 @@ class TabOut {
         }
         edition := "?"
         try edition := RegRead("HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "EditionID")
-        this.Log("--- opening, version 22. Windows " A_OSVersion " " edition ", screen " A_ScreenWidth "x" A_ScreenHeight ", allowed " this.Allowed() ", 60 frames " Frames.On() ", restart needed " Before())
+        this.Log("--- opening, version 23. Windows " A_OSVersion " " edition ", screen " A_ScreenWidth "x" A_ScreenHeight ", allowed " this.Allowed() ", 60 frames " Frames.On() ", restart needed " Before())
         if !this.Allowed() {
             if (MsgBox("Windows needs your OK once before Roblox can run in its own window.`n`nThis turns on a Windows feature called child sessions. Windows asks you for permission next.", this.title, "OKCancel") != "OK")
                 ExitApp
@@ -13383,6 +13630,8 @@ GetBack() {
     if (Cfg["TellGone"] && gone > 40)
         Discord.Say("Back in the game", "It took " Span(gone) "." (Cfg["WayBack"] ? " Now going back to your spot." : ""), 0x7CCB62)
     Trip.due := Cfg["WayBack"] = 1
+    if Rest(2500)
+        Daily.Close(true)
     return true
 }
 ; waits, but not when the macro gets stopped
@@ -16151,7 +16400,7 @@ StartMacro(what := "") {
         Baits := NewBaits()
         Lost := 0, Trip.due := Trip.noted := Trip.busy := false, Trip.tries := Trip.rests := Trip.carrots := 0
         WinText.off := false, WinText.bad := 0
-        AddLog("Started " JobName() " (version 22, window " View.w "x" View.h (Hunt.On ? ", " Cfg[Hunt.Key("Mode")] (Hunt.ByHand ? "" : ", " (Hunt.Fish = "" ? "any fish" : Hunt.Fish " = " Hunt.Rare)) : "") ")")
+        AddLog("Started " JobName() " (version 23, window " View.w "x" View.h (Hunt.On ? ", " Cfg[Hunt.Key("Mode")] (Hunt.ByHand ? "" : ", " (Hunt.Fish = "" ? "any fish" : Hunt.Fish " = " Hunt.Rare)) : "") ")")
     } else
         AddLog("Resumed")
     ClosePicker()
@@ -16245,7 +16494,9 @@ Tick() {
     line := Status "|" Stats.caught "|" Round(Stats.xp) "|" Round(Stats.money) "|" CastLog.Length "|" (CastLog.Length ? CastLog[CastLog.Length] : "") "|" State "|" Stats.level "|" PresentText() "|" Roll.tries "|" Roll.now "|" Gun.shots "/" Gun.hits "/" Gun.lost (Teach.on || Trip.busy ? "|" Teach.note "|" Teach.spots.Length "|" Teach.ship "|" Me.Text() : "")
     show := (Cfg["ShowHud"] && State != "stopped" || Teach.on) && View.hwnd && WinActive("ahk_id " View.hwnd)
     if (show && !Hud.on) {
-        k := A_ScreenDPI / 96
+        k := HudSize()
+        if (Abs(k - Hud.k) > 0.01)
+            DllCall("gdiplus\GdipDeleteGraphics", "ptr", Hud.pic.gr), Hud.k := k, Hud.pic := Canvas(Round(250 * k), Round(97 * k), k)
         Hud.win.Show("NA x" (View.x + 8) " y" (View.y + View.h - Round(229 * k)) " w" Hud.pic.w " h" Hud.pic.h)
         WinSetTransparent 228, Hud.win
         Hud.on := true, Hud.line := ""
@@ -16254,6 +16505,7 @@ Tick() {
         Hud.on := false
     }
     if !Busy {
+        FitWindow()
         if (State = "run" && Cfg["TellHour"] && RunSeconds() >= Stats.hourAt)
             HourReport()
         Discord.Pump()
@@ -16376,11 +16628,36 @@ PutSetting(key, v) {
 ; main button, and the game's own power bar with its green cap as the centerpiece.
 ; Everything is laid out on a grid of 1040 x 600 and scaled to the screen: the list of
 ; pages on the left takes 140, and the pages themselves count from there.
+; how big things should be on the monitor this window is on (0: the main one)
+MonitorFit(hwnd) {
+    mon := hwnd ? DllCall("MonitorFromWindow", "ptr", hwnd, "uint", 2, "ptr") : DllCall("MonitorFromPoint", "int64", 0, "uint", 1, "ptr")
+    info := Buffer(40, 0), NumPut("uint", 40, info), dpi := 0
+    if !DllCall("GetMonitorInfoW", "ptr", mon, "ptr", info)
+        return {k: A_ScreenDPI / 96, dpi: A_ScreenDPI, x: 0, y: 0, w: A_ScreenWidth, h: A_ScreenHeight}
+    try DllCall("Shcore\GetDpiForMonitor", "ptr", mon, "int", 0, "uint*", &dpi, "uint*", &also := 0)
+    dpi := dpi ? dpi : A_ScreenDPI, x := NumGet(info, 20, "int"), y := NumGet(info, 24, "int"), w := NumGet(info, 28, "int") - x, h := NumGet(info, 32, "int") - y
+    ; never bigger than the monitor has room for
+    return {k: Max(0.5, Round(Min(dpi / 96, w * 0.96 / 1040, h * 0.94 / 600), 3)), dpi: dpi, x: x, y: y, w: w, h: h}
+}
+; Moved to another monitor? Then it gets the size that fits there, and stays inside of it
+FitWindow(*) {
+    if (!IsObject(Ui) || Ui.edit || GetKeyState("LButton", "P") || WinGetMinMax("ahk_id " Ui.g.Hwnd) = -1 || !DllCall("IsWindowVisible", "ptr", Ui.g.Hwnd))
+        return
+    m := MonitorFit(Ui.g.Hwnd)
+    if (Abs(m.k - Ui.k) < 0.01)
+        return
+    was := Critical(1000), old := Ui.pic, Ui.g.GetPos(&x, &y, &w0, &h0), w := Round(1040 * m.k), h := Round(600 * m.k)
+    Ui.k := m.k, Ui.pic := Canvas(w, h, m.k), DllCall("gdiplus\GdipDeleteGraphics", "ptr", old.gr), old := 0
+    x := Max(m.x, Min(m.x + m.w - w, x + (w0 - w) // 2)), y := Max(m.y, Min(m.y + m.h - h, y))
+    DllCall("SetWindowPos", "ptr", Ui.g.Hwnd, "ptr", 0, "int", x, "int", y, "int", w, "int", h, "uint", 0x14)
+    Critical was
+    DrawWindow()
+}
 BuildGui() {
     global Ui
     Gdip.Start()
     LoadFonts()
-    k := A_ScreenDPI / 96
+    k := MonitorFit(0).k
     ; colors for the plain windows (color picker, typing boxes)
     c := {bg: "14203A", panel: "1D2D4D", field: "2A4068", text: "F1F4F1", dim: "9DB0CF", accent: "FFB84D", dark: "1A1408"}
     g := Gui("-Caption -DPIScale +MinimizeBox +0x02000000", "Fisch Macro")
@@ -16396,6 +16673,9 @@ BuildGui() {
     for e in EnchantList()
         Ui.enchants.names.Push(e.name)
     OnMessage(0x0F, OnPaint), OnMessage(0x14, (w, l, m, h) => h = Ui.g.Hwnd ? 1 : "")
+    ; let go after moving it, another monitor, or other display settings
+    for m_ in [0x232, 0x2E0, 0x7E]
+        OnMessage(m_, (w, l, m, h) => (h = Ui.g.Hwnd ? SetTimer(FitWindow, -60) : 0, m = 0x2E0 && h = Ui.g.Hwnd ? 0 : ""))
     OnMessage(0x201, OnMouseDown), OnMessage(0x200, OnMouseMove), OnMessage(0x2A3, OnMouseLeave), OnMessage(0x20A, OnWheel)
     g.OnEvent("Close", (*) => ExitApp())
     g.OnEvent("Escape", (*) => EndTyping(false))
@@ -17328,12 +17608,14 @@ EndTyping(keep) {
 }
 
 ; ------------------------------------------------------------- box in the game
+; as big as fits the game, also when that's on a small monitor
+HudSize() => Round(Max(0.7, Min(MonitorFit(View.hwnd).dpi / 96, View.h / 1150)), 3)
 BuildHud() {
     global Hud
     k := A_ScreenDPI / 96
     w := Gui("-Caption -DPIScale +AlwaysOnTop +ToolWindow +E0x08000020")
     w.BackColor := "14203A"
-    Hud := {win: w, on: false, pic: Canvas(Round(250 * k), Round(97 * k), k), line: ""}
+    Hud := {win: w, on: false, k: k, pic: Canvas(Round(250 * k), Round(97 * k), k), line: ""}
 }
 DrawHud() {
     d := Hud.pic, last := CastLog.Length ? CastLog[CastLog.Length] : -1
